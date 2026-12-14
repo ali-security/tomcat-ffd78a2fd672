@@ -40,6 +40,7 @@ import java.security.cert.TrustAnchor;
 import java.security.cert.X509CertSelector;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.EnumSet;
@@ -176,6 +177,22 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 .assertEquals(HttpServletResponse.SC_OK, testOCSP(OCSP_SERVER_CERT_REVOKED_RESPONSE, false, false)));
     }
 
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspResponderHttpError_ServerVerifiesClientCertificateOnly() throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        testOCSPWithClientResponder(OCSP_CLIENT_CERT_GOOD_RESPONSE, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, 0,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspResponseTooLarge_ServerVerifiesClientCertificateOnly() throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        testOCSPWithClientResponder(OCSP_CLIENT_CERT_GOOD_RESPONSE, HttpServletResponse.SC_OK, 200 * 1024,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
     @Test
     public void testOcspResponderUrlDiscoveryViaCertificateAIA() throws Exception {
         final int ocspPort = 8888;
@@ -202,11 +219,17 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private void testOCSPWithClientResponder(String clientResponsePath, TestOCSPAction testOCSPAction)
             throws Exception {
+        testOCSPWithClientResponder(clientResponsePath, HttpServletResponse.SC_OK, 0, testOCSPAction);
+    }
+
+    private void testOCSPWithClientResponder(String clientResponsePath, int responseStatus, int padding,
+            TestOCSPAction testOCSPAction) throws Exception {
         final int ocspResponderPortForClient = 8889;
         Assume.assumeTrue("Port " + ocspResponderPortForClient + " is not available.",
                 isPortAvailable(ocspResponderPortForClient));
         try (FakeOcspResponder fakeOcspResponder = new FakeOcspResponder(
-                Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()), ocspResponderPortForClient)) {
+                Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()), ocspResponderPortForClient,
+                responseStatus, padding)) {
             fakeOcspResponder.start();
             testOCSPAction.execute();
         }
@@ -362,6 +385,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private static class FakeOcspResponder implements Closeable {
         private final byte[] ocspResponse;
+        private int responseStatus = HttpServletResponse.SC_OK;
         private HttpServer server;
         private int port;
         private boolean strictPath = false;
@@ -378,6 +402,11 @@ public class TestOcspIntegration extends TomcatBaseTest {
             this.port = port;
         }
 
+        FakeOcspResponder(byte[] ocspResponse, int port, int responseStatus, int padding) {
+            this(padding > 0 ? Arrays.copyOf(ocspResponse, ocspResponse.length + padding) : ocspResponse, port);
+            this.responseStatus = responseStatus;
+        }
+
         void start() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
             server.createContext(this.path, httpExchange -> {
@@ -392,7 +421,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 byte[] body = ocspResponse;
                 Headers headers = httpExchange.getResponseHeaders();
                 headers.add("Content-Type", "application/ocsp-response");
-                httpExchange.sendResponseHeaders(HttpServletResponse.SC_OK, body.length);
+                httpExchange.sendResponseHeaders(responseStatus, body.length);
                 try (OutputStream os = httpExchange.getResponseBody()) {
                     os.write(body);
                 }
